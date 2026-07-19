@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Low-Quality Videos/Shorts Filter + Ads Sign Remover
 // @namespace    http://tampermonkey.net/
-// @version      2.2.1
+// @version      2.2.0
 // @description  Filters out low-view videos and shorts from recommendations + removes ads sign
 // @author       NiceL
 // @match        *://*.youtube.com/*
@@ -74,12 +74,17 @@
 
     function IsSpace(Char)
     {
-        return Char === ' ';
+        return Char === ' ' || Char === '\u00A0' || Char === '\u202F';
     }
 
     function IsSeparator(Char)
     {
         return Char === '.' || Char === ',';
+    }
+
+    function IsLetter(Char)
+    {
+        return /^\p{L}$/u.test(Char);
     }
 
     function ContainsDigit(Text)
@@ -95,26 +100,89 @@
         return false;
     }
 
+    /*function HasLargeViewCount(Text)
+    {
+        var Digits = 0;
+        var Spaces = 0;
+        var Separators = 0;
+        var Chars = 0;
+
+        for (var i = 0; i < Text.length; i++)
+        {
+            var A = Text[i];
+            if (IsDigit(A))
+                Digits++;
+            else if (IsSpace(A))
+                Spaces++;
+            else if (IsSeparator(A))
+                Separators++;
+            else
+                Chars++;
+        }
+
+
+        if (Digits == 0)
+        {
+            return false;
+        }
+
+        if (Chars > 0 || Spaces > 0 || Separators > 0)
+        {
+            return true;
+        }
+        else if (Digits >= 4)
+        {
+            return true;
+        }
+
+        return false;
+    }*/
     function HasLargeViewCount(Text)
     {
-        for (var i = 0; i < Text.length - 2; i++)
+        //
+        //
+
+        if (Text.includes('\u00A0'))
+        {
+            return true;
+        }
+
+        //
+        //
+
+        for (var i = 0; i < Text.length - 1; i++)
         {
             var A = Text[i];
             var B = Text[i + 1];
-            var C = Text[i + 2];
-
-            // Pattern: "1K views" (letter + space + letter)
-            if (!IsDigit(A) && IsSpace(B) && !IsDigit(C))
+            if (IsDigit(A) && IsSeparator(B))
             {
                 return true;
             }
-
-            // Pattern: "1.2K" or "1,234" (digit + separator + digit)
-            if (IsDigit(A) && IsSeparator(B) && IsDigit(C))
+            else if (IsDigit(A) && IsLetter(B))
             {
                 return true;
             }
         }
+
+        //
+        //
+
+        var Digits = 0;
+        for (var i = 0; i < Text.length; i++)
+        {
+            var A = Text[i];
+            if (IsDigit(A))
+            {
+                Digits++;
+            }
+        }
+        if (Digits >= 4)
+        {
+            return true;
+        }
+
+        //
+        //
 
         return false;
     }
