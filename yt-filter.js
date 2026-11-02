@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         YouTube Low-Quality Videos/Shorts Filter + Ads Sign Remover
 // @namespace    http://tampermonkey.net/
-// @version      2.2.2
-// @description  Filters out low-view videos and shorts from recommendations + removes ads sign
+// @version      3.0.3
+// @description  Filters out low-view videos, streams and shorts from recommendations + removes ads sign
 // @author       NiceL
 // @match        *://*.youtube.com/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=youtube.com
 // @updateURL    https://raw.githubusercontent.com/N1ceL/qzUZ0MzKrx/refs/heads/main/yt-filter.js
 // @downloadURL  https://raw.githubusercontent.com/N1ceL/qzUZ0MzKrx/refs/heads/main/yt-filter.js
+// @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
@@ -22,11 +23,15 @@
     const Config =
     {
         // !!! YOU CAN EDIT SETTINGS HERE !!!
-        EnableVideosFilter: true,
-        EnableShortsFilter: true,
-        EnableAdsSignRemover: true,
+        EnableVideosFilter: true,   // hides low-view videos and streams on the home page and next to a video
+        EnableShortsFilter: true,   // skips low-like shorts (but never the one you opened yourself)
+        EnableAdsSignRemover: true, // hides the "Includes paid promotion" sign on video previews
 
-        MinShortsLikes: 200,
+        // YouTube writes numbers below 1000 in full and shortens bigger ones ("1.2K", "1,2 тыс."),
+        // so these limits work up to 1000 (a bigger value works like 1000)
+        MinVideoViews: 1000,
+        MinLiveViewers: 30,
+        MinShortsLikes: 100,
 
         Debug: true,
     };
@@ -46,344 +51,186 @@
     }
 
     //------------------------------------------------------------------------------------------------------
-    // URL Utilities
-    //------------------------------------------------------------------------------------------------------
-
-    function IsFeed()
-    {
-        var Pathname = location.pathname;
-
-        return Pathname.startsWith("/feed")
-            || Pathname.startsWith("/playlist")
-            || Pathname.startsWith("/@");
-    }
-
-    function IsShorts()
-    {
-        return location.pathname.startsWith("/shorts");
-    }
-
-    //------------------------------------------------------------------------------------------------------
     // Text Analyzer
     //------------------------------------------------------------------------------------------------------
 
-    function IsDigit(Char)
+    // Reads a YouTube counter in any language: "714", "Зрителей: 71", "380 watching", "1.2K", "47 тыс.",
+    // "1万", "1,234". Numbers below 1000 are always written in full, bigger ones are digit-grouped or
+    // shortened, so for them it returns Infinity ("1000 or more").
+    // Returns null if there is no number or it can't be read (non-latin digits).
+    // IsBareNumber: the text is only a number with its multiplier ("43 тыс."), without words like "views"
+    function ParseCount(Text, IsBareNumber)
     {
-        return Char >= '0' && Char <= '9';
-    }
+        // RTL languages can have invisible direction marks around numbers
+        Text = Text.replace(/\p{Cf}/gu, "");
 
-    function IsSpace(Char)
-    {
-        return Char === ' ' || Char === '\u00A0' || Char === '\u202F';
-    }
-
-    function IsSeparator(Char)
-    {
-        return Char === '.' || Char === ',';
-    }
-
-    function IsLetter(Char)
-    {
-        return /^\p{L}$/u.test(Char);
-    }
-
-    function ContainsDigit(Text)
-    {
-        for (var i = 0; i < Text.length; i++)
-        {
-            if (IsDigit(Text[i]))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /*function HasLargeViewCount(Text)
-    {
-        var Digits = 0;
-        var Spaces = 0;
-        var Separators = 0;
-        var Chars = 0;
-
-        for (var i = 0; i < Text.length; i++)
-        {
-            var A = Text[i];
-            if (IsDigit(A))
-                Digits++;
-            else if (IsSpace(A))
-                Spaces++;
-            else if (IsSeparator(A))
-                Separators++;
-            else
-                Chars++;
-        }
-
-
-        if (Digits == 0)
-        {
-            return false;
-        }
-
-        if (Chars > 0 || Spaces > 0 || Separators > 0)
-        {
-            return true;
-        }
-        else if (Digits >= 4)
-        {
-            return true;
-        }
-
-        return false;
-    }*/
-    function HasLargeViewCount(Text)
-    {
-        //
-        //
-
-        if (Text.includes('\u00A0'))
-        {
-            return true;
-        }
-
-        //
-        //
-
-        for (var i = 0; i < Text.length - 1; i++)
-        {
-            var A = Text[i];
-            var B = Text[i + 1];
-            if (IsDigit(A) && IsSeparator(B))
-            {
-                return true;
-            }
-            else if (IsDigit(A) && IsLetter(B))
-            {
-                return true;
-            }
-        }
-
-        //
-        //
-
-        var Digits = 0;
-        for (var i = 0; i < Text.length; i++)
-        {
-            var A = Text[i];
-            if (IsDigit(A))
-            {
-                Digits++;
-            }
-        }
-        if (Digits >= 4)
-        {
-            return true;
-        }
-
-        //
-        //
-
-        return false;
-    }
-
-    function ParseShortsLikes(Text)
-    {
-        if (!Text)
+        var Match = /\p{Nd}+(?:[.,'\u2019\u066B\u066C\s]\p{Nd}+)*/u.exec(Text);
+        if (!Match)
         {
             return null;
         }
 
-        var bHasDigit = false;
-        var bHasSpace = false;
-        var bHasSeparator = false;
+        var NumberText = Match[0];
+        var Before = Text.slice(0, Match.index);
+        var After = Text.slice(Match.index + NumberText.length);
 
-        for (var i = 0; i < Text.length; i++)
+        // "1,234", "1 234", "1.2K", "12345"
+        var IsGrouped = /[^\p{Nd}]/u.test(NumberText) || NumberText.length > 3;
+
+        // a bare number has no other words, so a letter after any space is its multiplier
+        if (IsBareNumber)
         {
-            var A = Text[i];
-
-            if (IsDigit(A))
-            {
-                bHasDigit = true;
-            }
-
-            if (IsSpace(A))
-            {
-                bHasSpace = true;
-            }
-
-            if (IsSeparator(A))
-            {
-                bHasSeparator = true;
-            }
+            Before = Before.trim();
+            After = After.trim();
         }
 
-        if (!bHasDigit)
-        {
-            return null;
-        }
-        else if (bHasSpace || bHasSeparator)
+        // a multiplier word right next to the number or behind a no-break space: "47K", "47 тыс.", "1万", "elfu 47"
+        // (YouTube never puts a normal space there, it's only used before words like "watching")
+        var IsShortened = /^[\u00A0\u202F]?\p{L}/u.test(After) || /\p{L}[\u00A0\u202F]?$/u.test(Before);
+
+        if (IsGrouped || IsShortened)
         {
             return Infinity;
         }
-        else
-        {
-            var Num = Number(Text);
-            return isNaN(Num) ? null : Num;
-        }
-    }
 
-    //------------------------------------------------------------------------------------------------------
-    // Quality Checks
-    //------------------------------------------------------------------------------------------------------
-
-    function IsLowQualityVideo(ViewsText)
-    {
-        if (!ViewsText)
-        {
-            return false;
-        }
-
-        var Text = ViewsText.innerText;
-        if (!Text || Text.length === 0)
-        {
-            return false;
-        }
-
-        Text = Text.trim();
-
-        var HasViews = ContainsDigit(Text);
-        var HasEnoughViews = HasLargeViewCount(Text); // because of different languages I made a simple method to detect >1000 views based on indirect signs
-        var IsLowQuality = !HasViews || !HasEnoughViews;
-        if (IsLowQuality)
-        {
-            Log("Low Quality Video", "ViewsText: \"" + Text + "\"");
-        }
-
-        return IsLowQuality;
-    }
-
-    function IsLowQualityShort(LikesText)
-    {
-        if (!LikesText)
-        {
-            return false;
-        }
-
-        var Text = LikesText.innerText;
-        if (!Text || Text.length === 0)
-        {
-            return false;
-        }
-
-        Text = Text.trim();
-
-        var Likes = ParseShortsLikes(Text);
-        if (Likes === null)
-        {
-            return false;
-        }
-
-        var IsLowQuality = Likes < Config.MinShortsLikes;
-        if (IsLowQuality)
-        {
-            Log("Low Quality Short", "LikesText: \"" + Text + "\"");
-        }
-
-        return IsLowQuality;
+        return /^[0-9]+$/.test(NumberText) ? parseInt(NumberText, 10) : null;
     }
 
     //------------------------------------------------------------------------------------------------------
     // Videos Filter
     //------------------------------------------------------------------------------------------------------
 
-    function ProcessRightPanelVideo(Element)
+    var HiddenAttribute = "yt-filter-hidden";
+
+    function GetRecommendedVideos()
     {
-        if (!Element)
+        if (!Config.EnableVideosFilter)
         {
-            return;
+            return [];
         }
 
-        // we are getting a strings from a video panel (row isn't needed, we know that string[2] is always a views count)
-        var ViewsElements = Element.querySelectorAll(".ytAttributedStringHost");
-        if (ViewsElements.length < 3)
+        if (location.pathname === "/")
         {
-            return;
+            return document.querySelectorAll("ytd-browse[page-subtype='home'] yt-lockup-view-model");
         }
 
-        // we are getting a views text from a string[2]
-        var ViewsText = ViewsElements[2];
-        if (IsLowQualityVideo(ViewsText))
+        if (location.pathname === "/watch")
         {
-            Element.remove();
+            return document.querySelectorAll("ytd-watch-next-secondary-results-renderer yt-lockup-view-model");
         }
+
+        return [];
     }
 
-    function ProcessMainPanelVideo(Element)
+    function HasPlayIcon(Part)
     {
-        if (!Element)
+        var Icon = Part.previousElementSibling;
+        return Icon !== null && Icon.matches(".ytContentMetadataViewModelLeadingIcon, .yt-content-metadata-view-model__leading-icon");
+    }
+
+    // returns the views (or live viewers) part of a video, e.g. "208 млн", "Зрителей: 71", or null
+    // the parts are recognized by their marks, not by position, because pages arrange them differently:
+    // "channel / views • time" next to a video, "channel • views • time" on the home page, "views • time" on a channel
+    // (the title isn't used, so it doesn't matter what extensions like DeArrow do with it)
+    function GetViewsPart(Video, IsLive)
+    {
+        var Parts = Video.querySelectorAll(".ytContentMetadataViewModelMetadataText, .yt-content-metadata-view-model__metadata-text");
+
+        // the views are marked with a "play" icon
+        for (var i = 0; i < Parts.length; i++)
         {
-            return;
+            if (HasPlayIcon(Parts[i]))
+            {
+                return Parts[i];
+            }
         }
 
-        // skip if its a stack of videos, but not a single video (it's without a views information anyway)
-        if (Element.querySelector(".ytCollectionsStackHost"))
+        // otherwise the views are the first part with an accessibility label ("208 миллионов просмотров"),
+        // a channel name doesn't have it, and a video has one more labeled part after the views - the upload time
+        var LabeledParts = [];
+        for (var j = 0; j < Parts.length; j++)
         {
-            return;
+            if (Parts[j].hasAttribute("aria-label"))
+            {
+                LabeledParts.push(Parts[j]);
+            }
         }
 
-        // we are getting a rows of video panel (we can't get just a strings, because it's on different positions)
-        var MetadataRows = Element.querySelectorAll(".ytContentMetadataViewModelMetadataRow");
-        if (MetadataRows.length < 2)
+        if (LabeledParts.length < (IsLive ? 1 : 2))
         {
-            return;
+            return null;
         }
 
-        // we are getting a strings of a row[1] (we know that row[1] always contains a string[0] as views count)
-        var ViewsElements = MetadataRows[MetadataRows.length - 1].querySelectorAll(".ytAttributedStringHost");
-        if (ViewsElements.length < 2)
+        return LabeledParts[0];
+    }
+
+    // returns a description of why the video is low quality, or null if it's fine
+    function GetLowQualityReason(Video)
+    {
+        // playlists and mixes don't have views
+        if (Video.querySelector("yt-collections-stack"))
         {
-            return;
+            return null;
         }
 
-        // we are getting a views text from a string[0]
-        var ViewsText = ViewsElements[0];
-        if (IsLowQualityVideo(ViewsText))
+        var IsLive = Video.querySelector(".ytBadgeShapeThumbnailLive, .yt-badge-shape--thumbnail-live") !== null;
+
+        var ViewsPart = GetViewsPart(Video, IsLive);
+        if (!ViewsPart)
         {
-            Element.remove();
+            return null;
         }
+
+        // nothing is hidden when the number can't be read ("No views" is shown as "0" anyway),
+        // the views with a "play" icon are a bare number ("43 тыс.")
+        var ViewsText = ViewsPart.textContent.trim();
+        var Views = ParseCount(ViewsText, HasPlayIcon(ViewsPart));
+        if (Views === null || Views >= (IsLive ? Config.MinLiveViewers : Config.MinVideoViews))
+        {
+            return null;
+        }
+
+        return (IsLive ? "viewers" : "views") + ": \"" + ViewsText + "\"";
     }
 
     function RunVideosFilter()
     {
-        if (!Config.EnableVideosFilter)
+        var CheckedVideos = new Set();
+
+        var Videos = GetRecommendedVideos();
+        for (var i = 0; i < Videos.length; i++)
         {
-            return;
+            var Video = Videos[i];
+            CheckedVideos.add(Video);
+
+            // on the home page the whole grid cell is hidden, next to a video - the video itself
+            // (hidden, not removed: removing breaks YouTube's rendering and other extensions)
+            var Card = Video.closest("ytd-rich-item-renderer") || Video;
+
+            var Reason = GetLowQualityReason(Video);
+            if (Reason && !Card.hasAttribute(HiddenAttribute))
+            {
+                Card.setAttribute(HiddenAttribute, "");
+
+                var Title = Video.querySelector("h3[title]");
+                Log("Low Quality Video", Reason + (Title ? ", title: \"" + Title.title + "\"" : ""));
+            }
+            else if (!Reason && Card.hasAttribute(HiddenAttribute))
+            {
+                Card.removeAttribute(HiddenAttribute);
+            }
         }
 
-        if (IsShorts() || IsFeed())
+        // YouTube reuses cards for other videos, so a hidden card that isn't low quality anymore is shown again
+        // (cards of currently hidden pages, like the home page while watching a video, are checked here too)
+        var HiddenCards = document.querySelectorAll("[" + HiddenAttribute + "]");
+        for (var j = 0; j < HiddenCards.length; j++)
         {
-            return;
-        }
-
-        var VideoList = document.querySelectorAll(".lockup.ytLockupViewModelWrapper");
-        for (var i = 0; i < VideoList.length; i++)
-        {
-            var Video = VideoList[i];
-
-            var Parent = Video.parentElement;
-            if (!Parent)
+            var HiddenCard = HiddenCards[j];
+            var HiddenVideo = HiddenCard.matches("yt-lockup-view-model") ? HiddenCard : HiddenCard.querySelector("yt-lockup-view-model");
+            if (!HiddenVideo || (!CheckedVideos.has(HiddenVideo) && !GetLowQualityReason(HiddenVideo)))
             {
-                continue;
-            }
-
-            if (Parent.id === "contents") // means that it's a video from a right panel
-            {
-                ProcessRightPanelVideo(Video);
-            }
-            else if (Parent.id === "content") // means that it's a video from a main page
-            {
-                ProcessMainPanelVideo(Parent.parentElement);
+                HiddenCard.removeAttribute(HiddenAttribute);
             }
         }
     }
@@ -392,18 +239,39 @@
     // Shorts Filter
     //------------------------------------------------------------------------------------------------------
 
-    function SkipToNextShort()
+    var CheckedShorts = new Set(); // every short is checked only once, so you can go back to a skipped one
+    var RecentLikes = [];          // likes texts seen on the last shorts: [{ Id, Texts }]
+    var WasOnShorts = false;
+
+    function GetShortId()
     {
-        var NavButtons = document.querySelectorAll("#navigation-button-down");
-        if (NavButtons.length < 1)
+        var Match = /^\/shorts\/([\w-]+)/.exec(location.pathname);
+        return Match ? Match[1] : null;
+    }
+
+    // the like button that is on the screen: YouTube keeps hidden overlays with outdated likes,
+    // e.g. when an ad short is shown, the normal overlay is hidden and the ad gets its own one
+    function GetShortLikesText()
+    {
+        var LikeButtons = document.querySelectorAll("ytd-shorts like-button-view-model");
+        for (var i = 0; i < LikeButtons.length; i++)
         {
-            return;
+            var Rect = LikeButtons[i].getBoundingClientRect();
+            if (Rect.width > 0 && Rect.height > 0 && Rect.bottom > 0 && Rect.top < window.innerHeight)
+            {
+                return LikeButtons[i].textContent.trim();
+            }
         }
 
-        var ClickTarget = NavButtons[0].querySelector(".ytSpecTouchFeedbackShapeTouchResponse");
-        if (ClickTarget)
+        return null;
+    }
+
+    function SkipToNextShort()
+    {
+        var NextButton = document.querySelector("ytd-shorts #navigation-button-down button");
+        if (NextButton)
         {
-            ClickTarget.click();
+            NextButton.click();
         }
     }
 
@@ -414,110 +282,125 @@
             return;
         }
 
-        if (!IsShorts() || IsFeed())
+        var Id = GetShortId();
+        if (!Id)
+        {
+            WasOnShorts = false;
+            return;
+        }
+
+        // the first short is the one you opened yourself
+        if (!WasOnShorts)
+        {
+            WasOnShorts = true;
+            CheckedShorts.add(Id);
+        }
+
+        var LikesText = GetShortLikesText();
+        if (!LikesText)
         {
             return;
         }
 
-        var VideoList = document.querySelectorAll(".reel-video-in-sequence-new.style-scope.ytd-shorts");
-        for (var i = 0; i < VideoList.length; i++)
+        // after switching shorts YouTube keeps showing the likes of a previous short until the new ones are loaded
+        // (sometimes for seconds), so the likes are trusted only if they differ from the ones seen on the last shorts
+        // (if two shorts really have the same likes, the second one just isn't checked)
+        var IsOutdated = false;
+        var Current = null;
+        for (var i = 0; i < RecentLikes.length; i++)
         {
-            var Video = VideoList[i];
-
-            // skip if its first openned shorts
-            if (i == 0)
+            if (RecentLikes[i].Id === Id)
             {
-                continue;
+                Current = RecentLikes[i];
             }
-
-            // skip if its not a current active shorts
-            if (!Video.querySelector("#reel-video-renderer"))
+            else if (RecentLikes[i].Texts.has(LikesText))
             {
-                continue;
+                IsOutdated = true;
             }
+        }
 
-            var LikeButton = Video.querySelector(".ytLikeButtonViewModelHost");
-            if (!LikeButton)
+        if (!Current)
+        {
+            Current = { Id: Id, Texts: new Set() };
+            RecentLikes.push(Current);
+            if (RecentLikes.length > 5)
             {
-                continue;
+                RecentLikes.shift();
             }
+        }
 
-            var LikesText = LikeButton.querySelector(".ytAttributedStringHost");
-            if (IsLowQualityShort(LikesText))
-            {
-                SkipToNextShort();
-            }
+        Current.Texts.add(LikesText);
+
+        if (CheckedShorts.has(Id) || IsOutdated)
+        {
+            return;
+        }
+
+        CheckedShorts.add(Id);
+
+        var Likes = ParseCount(LikesText, true); // the like button shows a bare number: "15", "1,2 тыс."
+        if (Likes !== null && Likes < Config.MinShortsLikes)
+        {
+            Log("Low Quality Short", "likes: \"" + LikesText + "\", id: " + Id);
+            SkipToNextShort();
         }
     }
 
     //------------------------------------------------------------------------------------------------------
-    // Ads Sign Remover (if you are tired of clicking on this sign million times instead of a video)
+    // Styles (+ Ads Sign Remover, if you are tired of clicking on this sign million times instead of a video)
     //------------------------------------------------------------------------------------------------------
 
-    var AdsStyleInjected = false;
+    var StylesInjected = false;
 
-    function RunAdsSignRemover()
+    function InjectStyles()
     {
-        if (!Config.EnableAdsSignRemover)
+        // the script starts so early that the page can be still empty
+        var Parent = document.head || document.documentElement;
+        if (StylesInjected || !Parent)
         {
             return;
         }
 
-        if (AdsStyleInjected)
-        {
-            return;
-        }
+        var Css = "[" + HiddenAttribute + "] { display: none !important; }";
 
-        if (IsShorts())
+        // the "Includes paid promotion" sign of a video preview, YouTube puts it in the top-left or bottom-left corner
+        if (Config.EnableAdsSignRemover)
         {
-            return;
+            Css += " .ytInlinePlayerControlsTopLeftControls, .ytInlinePlayerControlsBottomLeftControls { display: none !important; }";
         }
 
         var Style = document.createElement("style");
-        Style.textContent = ".ytInlinePlayerControlsTopLeftControls { display: none !important; }";
-        document.head.appendChild(Style);
+        Style.textContent = Css;
+        Parent.appendChild(Style);
 
-        AdsStyleInjected = true;
+        StylesInjected = true;
     }
 
     //------------------------------------------------------------------------------------------------------
-    // Event Listeners
+    // Main
     //------------------------------------------------------------------------------------------------------
 
-    document.addEventListener("yt-navigate-finish", function ()
+    var ScanScheduled = false;
+
+    // filters run right before the next frame is drawn, so filtered videos don't even flash on the screen
+    function ScheduleScan()
     {
-        setTimeout(() => {
+        if (ScanScheduled)
+        {
+            return;
+        }
+
+        ScanScheduled = true;
+        requestAnimationFrame(function ()
+        {
+            ScanScheduled = false;
+            InjectStyles();
             RunVideosFilter();
             RunShortsFilter();
-            RunAdsSignRemover();
-        }, 600);
-    });
+        });
+    }
 
-    window.addEventListener("message", function ()
-    {
-        setTimeout(() => {
-            RunVideosFilter();
-        }, 200);
-    });
-
-    window.addEventListener("load", function ()
-    {
-        setTimeout(() => {
-            RunVideosFilter();
-        }, 200);
-    });
-
-    window.addEventListener("scrollend", function ()
-    {
-        setTimeout(() => {
-            RunVideosFilter();
-        }, 0);
-    });
-
-    window.addEventListener("click", function ()
-    {
-        setTimeout(() => {
-            RunVideosFilter();
-        }, 200);
-    });
+    new MutationObserver(ScheduleScan).observe(document, { childList: true, subtree: true, characterData: true });
+    document.addEventListener("yt-navigate-finish", ScheduleScan);
+    ScheduleScan();
 })();
